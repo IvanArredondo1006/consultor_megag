@@ -3,34 +3,23 @@
 import io
 import os
 import re
-from datetime import datetime
+from pathlib import Path
 import pandas as pd
 import streamlit as st
-from pathlib import Path
 
 st.set_page_config(page_title="Grupo MEGAG | Buscador NIT / CIIU", page_icon="🔎", layout="wide")
 
 # -------------------------------------------------------------------
-# BRANDING MEGAG (paleta desde el logo)
+# BRANDING MEGAG
 # -------------------------------------------------------------------
-
 COLORS = {
-    "blue":   "#2E3192",
-    "cyan":   "#00AEEF",
-    "teal":   "#00C3B6",
-    "purple": "#662D91",
-    "magenta":"#EC008C",
-    "orange": "#F7941D",
-    "lime":   "#8CC63E",
-    "text":   "#7a7f8c",
-    "bg":     "#f7f8fc",
-    "card":   "#ffffff",
-    "border": "#eef0f4",
+    "blue":   "#2E3192", "cyan": "#00AEEF", "teal": "#00C3B6",
+    "purple": "#662D91", "magenta": "#EC008C", "orange": "#F7941D",
+    "lime":   "#8CC63E", "text": "#7a7f8c", "bg": "#f7f8fc",
+    "card":   "#ffffff", "border": "#eef0f4",
 }
-
-PRIMARY   = COLORS["blue"]
-ACCENT    = COLORS["teal"]
-GRADIENT  = f"linear-gradient(90deg, {COLORS['blue']} 0%, {COLORS['cyan']} 35%, {COLORS['teal']} 100%)"
+PRIMARY, ACCENT = COLORS["blue"], COLORS["teal"]
+GRADIENT = f"linear-gradient(90deg, {COLORS['blue']} 0%, {COLORS['cyan']} 35%, {COLORS['teal']} 100%)"
 
 BRAND_CSS = f"""
 <style>
@@ -95,22 +84,21 @@ BRAND_CSS = f"""
   color: var(--megag-primary) !important;
   font-weight: 800;
 }}
-
 .dataframe th {{ background: #fbfcfe; }}
 </style>
 """
 st.markdown(BRAND_CSS, unsafe_allow_html=True)
 
 # -------------------------------------------------------------------
-# BASES FIJAS
+# RUTAS RELATIVAS (dentro del repo)
 # -------------------------------------------------------------------
 BASE_DIR   = Path(__file__).resolve().parent
 DATA_DIR   = BASE_DIR / "data"
 ASSETS_DIR = BASE_DIR / "assets"
 
-# Archivos dentro del repo
 LOGO_PATH  = ASSETS_DIR / "logo Megag.png"
 
+# Bases fijas
 NIT_PATH   = DATA_DIR / "Base aplicabilidad , bancoldex , findeter , finagro.xlsx"
 NIT_SHEET  = "Hoja1"
 NIT_COL    = "NIT"
@@ -119,34 +107,10 @@ CIIU_PATH  = DATA_DIR / "CLASIFICACION FINAGRO CODIGO CIIU BASE LIMPIA.xlsx"
 CIIU_SHEET = "BASE"
 CIIU_COL   = "CODIGO"
 
-# Donde se guardan TODAS las respuestas de la encuesta (un solo Excel)
-SURVEY_PATH  = DATA_DIR / "encuesta_respuestas.xlsx"
-SURVEY_SHEET = "Hoja1"  # mantiene el mismo nombre de hoja
-
-# Columnas exactas tomadas de la plantilla (Hoja1 sin filas)
-SURVEY_COLUMNS = [
-    "Cédula / NIT",
-    "Nombre completo",
-    "Correo electrónico",
-    "Teléfono",
-    "CIIU - Opción 1",
-    "Actividad productiva (descripción de la actividad principal) - Opción 2",
-    "Origen de la materia prima (si aplica)",
-    "Ciudad / Municipio donde se realiza la actividad",
-    "Departamento",
-    "Dirección / Vereda",
-    "Número de hectáreas (si aplica)",
-    "Número de animales (si aplica)",
-    "Ingresos promedio anuales (solo para entrevistados no primarios)",
-    "¿Ha necesitado financiación en algún momento? (Sí / No)",
-    "¿Ha tenido crédito con línea Finagro? (Sí / No)",
-    "Dificultades o retos enfrentados o encontrados en relación con el crédito Finagro",
-    "Otros retos (si aplica)",
-    "Experiencia con otros créditos o financiamientos\n(Sí / No)",
-    "Cliente Bancolombia\n(Sí / No)",
-    "Sucursal (si aplica)",
-    "¿Requiere recursos y para qué?",
-]
+# Encuesta (PLANTILLA y RESPUESTAS en el MISMO archivo)
+SURVEY_FILE           = DATA_DIR / "ENCUENTA - AGROFUTURO (1).xlsx"   # plantilla actualizada
+SURVEY_SHEET_TEMPLATE = None   # None = primera hoja de la plantilla
+SURVEY_SHEET_RESP     = "Respuestas"
 
 # -------------------------------------------------------------------
 # Utilidades
@@ -157,49 +121,73 @@ def normalizar_nit(texto: str) -> str:
     return re.sub(r"\D+", "", str(texto)).strip()
 
 @st.cache_data(show_spinner=False)
-def leer_excel_fijo(path: str, sheet: str) -> pd.DataFrame:
+def leer_excel_fijo(path: Path, sheet: str) -> pd.DataFrame:
     df = pd.read_excel(path, sheet_name=sheet)
-    if isinstance(df, dict):
+    if isinstance(df, dict):  # por si sheet=None y devuelve dict
         df = list(df.values())[0]
     return df
 
 def df_to_xlsx_bytes(df: pd.DataFrame) -> bytes:
     buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Resultados")
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        df.to_excel(w, index=False, sheet_name="Resultados")
     buf.seek(0)
     return buf.read()
 
-def ensure_parent_dir(path: str):
-    parent = os.path.dirname(path)
-    if parent and not os.path.exists(parent):
-        os.makedirs(parent, exist_ok=True)
+def load_survey_template(path: Path, sheet: str | None = None) -> tuple[list[str], dict]:
+    """
+    Lee la plantilla de encuesta.
+    - Encabezado => pregunta.
+    - Celdas no vacías debajo => opciones de lista (selectbox).
+    Devuelve (columns, options_map).
+    """
+    xls = pd.ExcelFile(path)
+    use_sheet = sheet or xls.sheet_names[0]
+    df = pd.read_excel(xls, sheet_name=use_sheet, header=0)
 
-def ensure_survey_file(path: str, sheet: str, columns: list):
-    """Si no existe el Excel de encuestas, lo crea con encabezados; si existe, no lo toca."""
-    ensure_parent_dir(path)
-    if not os.path.exists(path):
-        df_init = pd.DataFrame(columns=columns)
-        with pd.ExcelWriter(path, engine="openpyxl") as w:
-            df_init.to_excel(w, index=False, sheet_name=sheet)
+    columns = [str(c).strip() for c in df.columns]
+    options_map: dict[str, list[str]] = {}
 
-def append_survey_row(path: str, sheet: str, columns: list, row_dict: dict):
-    """Agrega una fila alineando al esquema de columnas (crea el archivo si no existe)."""
-    ensure_survey_file(path, sheet, columns)
+    for c in df.columns:
+        col = df[c]
+        # toma todas las filas no vacías como opciones
+        opts_raw = [str(v).strip() for v in col.dropna().astype(str).tolist()]
+        opts = [o for o in opts_raw if o and o.lower() != "nan"]
+        # únicos conservando orden
+        seen = set()
+        opts_unique = [o for o in opts if not (o in seen or seen.add(o))]
+        options_map[str(c).strip()] = opts_unique
+
+    return columns, options_map
+
+def append_response_same_file(path: Path, sheet_resp: str, columns: list[str], row: dict):
+    """
+    Agrega una fila a la hoja 'sheet_resp' dentro del MISMO Excel de la plantilla.
+    Si no existe la hoja, la crea con los encabezados = columns.
+    Conserva las demás hojas.
+    """
+    # Cargar todas las hojas existentes (o crear libro vacío)
     try:
-        df_exist = pd.read_excel(path, sheet_name=sheet)
-    except Exception:
-        df_exist = pd.DataFrame(columns=columns)
+        book = pd.read_excel(path, sheet_name=None)
+    except FileNotFoundError:
+        book = {}
 
-    # Alinear a columnas y mantener orden
-    row_series = {col: row_dict.get(col, "") for col in columns}
-    df_final = pd.concat([df_exist, pd.DataFrame([row_series])], ignore_index=True)
+    # Hoja de respuestas existente o nueva con encabezados
+    df_resp = book.get(sheet_resp, pd.DataFrame(columns=columns))
 
+    # Alinear al orden de columnas de la plantilla
+    aligned = {col: row.get(col, "") for col in columns}
+    df_resp = pd.concat([df_resp, pd.DataFrame([aligned])], ignore_index=True)
+    book[sheet_resp] = df_resp
+
+    # Escribir TODAS las hojas (plantilla + respuestas)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(path, engine="openpyxl") as w:
-        df_final.to_excel(w, index=False, sheet_name=sheet)
+        for name, d in book.items():
+            d.to_excel(w, index=False, sheet_name=name)
 
 # -------------------------------------------------------------------
-# Header con logo + título (logo nítido con ancho fijo)
+# Header con logo + título
 # -------------------------------------------------------------------
 col_logo, col_title = st.columns([1, 5])
 with col_logo:
@@ -238,7 +226,9 @@ except Exception as e:
 # -------------------------------------------------------------------
 tabs = st.tabs(["🔢 Buscar por NIT", "🏷️ Buscar por CIIU"])
 
-# --- Tab NIT ---
+# ---------------------------
+# TAB NIT
+# ---------------------------
 with tabs[0]:
     st.markdown('<div class="megag-card">', unsafe_allow_html=True)
     st.markdown("### 🔢 Búsqueda por NIT (exacta)")
@@ -252,100 +242,81 @@ with tabs[0]:
             if NIT_COL not in DF_NIT.columns:
                 st.error(f"La columna '{NIT_COL}' no existe en la base por NIT.")
             else:
-                nit_objetivo = normalizar_nit(valor_nit_in)
+                nit_obj = normalizar_nit(valor_nit_in)
                 tmp = DF_NIT.copy()
                 tmp["_NIT_NORM"] = tmp[NIT_COL].astype(str).map(normalizar_nit)
-                res = tmp[tmp["_NIT_NORM"] == nit_objetivo].drop(columns=["_NIT_NORM"], errors="ignore")
+                res = tmp[tmp["_NIT_NORM"] == nit_obj].drop(columns=["_NIT_NORM"], errors="ignore")
 
                 st.markdown(f"**Coincidencias:** {len(res)}")
                 if res.empty:
                     st.warning("No se encontraron resultados en la base por NIT.")
-                    # ---------- ENCUESTA (según plantilla) ----------
-                    st.markdown("#### 📝 Registrar datos (se guardarán en el Excel maestro)")
-                    with st.form("form_nit_no_encontrado", clear_on_submit=True):
-                        colA, colB = st.columns(2)
-                        # Lado A
-                        with colA:
-                            cedula_nit = st.text_input("Cédula / NIT *", value=nit_objetivo)
-                            nombre = st.text_input("Nombre completo *")
-                            correo = st.text_input("Correo electrónico")
-                            telefono = st.text_input("Teléfono")
-                            ciiu1 = st.text_input("CIIU - Opción 1")
-                            actividad = st.text_input("Actividad productiva (descripción de la actividad principal) - Opción 2")
-                            origen_mp = st.text_input("Origen de la materia prima (si aplica)")
-                            ciudad = st.text_input("Ciudad / Municipio donde se realiza la actividad")
-                            dpto = st.text_input("Departamento")
-                            direccion = st.text_input("Dirección / Vereda")
-                        # Lado B
-                        with colB:
-                            hectareas = st.number_input("Número de hectáreas (si aplica)", min_value=0.0, step=1.0, format="%.2f")
-                            animales  = st.number_input("Número de animales (si aplica)", min_value=0, step=1)
-                            ingresos  = st.number_input("Ingresos promedio anuales (solo para entrevistados no primarios)", min_value=0.0, step=100000.0, format="%.0f")
-                            neces_fin = st.radio("¿Ha necesitado financiación en algún momento? (Sí / No)", ["", "Sí", "No"], index=0, horizontal=True)
-                            credito_f = st.radio("¿Ha tenido crédito con línea Finagro? (Sí / No)", ["", "Sí", "No"], index=0, horizontal=True)
-                            dif_cred  = st.text_area("Dificultades o retos enfrentados o encontrados en relación con el crédito Finagro")
-                            otros_ret = st.text_area("Otros retos (si aplica)")
-                            exp_otros = st.radio("Experiencia con otros créditos o financiamientos\n(Sí / No)", ["", "Sí", "No"], index=0, horizontal=True)
-                            cliente_bl = st.radio("Cliente Bancolombia\n(Sí / No)", ["", "Sí", "No"], index=0, horizontal=True)
-                            sucursal = st.text_input("Sucursal (si aplica)")
-                            requiere = st.text_area("¿Requiere recursos y para qué?")
 
-                        enviar = st.form_submit_button("Guardar en Excel maestro")
-                        if enviar:
-                            if not cedula_nit.strip() or not nombre.strip():
-                                st.error("Por favor diligencia al menos **Cédula / NIT** y **Nombre completo**.")
-                            else:
-                                # Armar fila EXACTA a la plantilla
-                                row = {
-                                    "Cédula / NIT": cedula_nit.strip(),
-                                    "Nombre completo": nombre.strip(),
-                                    "Correo electrónico": correo.strip(),
-                                    "Teléfono": telefono.strip(),
-                                    "CIIU - Opción 1": ciiu1.strip(),
-                                    "Actividad productiva (descripción de la actividad principal) - Opción 2": actividad.strip(),
-                                    "Origen de la materia prima (si aplica)": origen_mp.strip(),
-                                    "Ciudad / Municipio donde se realiza la actividad": ciudad.strip(),
-                                    "Departamento": dpto.strip(),
-                                    "Dirección / Vereda": direccion.strip(),
-                                    "Número de hectáreas (si aplica)": hectareas,
-                                    "Número de animales (si aplica)": animales,
-                                    "Ingresos promedio anuales (solo para entrevistados no primarios)": ingresos,
-                                    "¿Ha necesitado financiación en algún momento? (Sí / No)": neces_fin,
-                                    "¿Ha tenido crédito con línea Finagro? (Sí / No)": credito_f,
-                                    "Dificultades o retos enfrentados o encontrados en relación con el crédito Finagro": dif_cred.strip(),
-                                    "Otros retos (si aplica)": otros_ret.strip(),
-                                    "Experiencia con otros créditos o financiamientos\n(Sí / No)": exp_otros,
-                                    "Cliente Bancolombia\n(Sí / No)": cliente_bl,
-                                    "Sucursal (si aplica)": sucursal.strip(),
-                                    "¿Requiere recursos y para qué?": requiere.strip(),
-                                }
-                                try:
-                                    append_survey_row(SURVEY_PATH, SURVEY_SHEET, SURVEY_COLUMNS, row)
-                                    st.success(f"✅ Respuesta guardada en: {SURVEY_PATH}")
-                                except Exception as e:
-                                    st.error(f"❌ No se pudo guardar la respuesta: {e}")
-                    # ------------------------------------------------
+                    # ---------------- ENCUESTA DINÁMICA ----------------
+                    try:
+                        survey_cols, survey_options = load_survey_template(SURVEY_FILE, SURVEY_SHEET_TEMPLATE)
+                    except Exception as e:
+                        st.error(f"No se pudo leer la plantilla de encuesta: {e}")
+                        survey_cols, survey_options = [], {}
+
+                    if survey_cols:
+                        st.markdown("#### 📝 Registrar datos (se guardarán en la hoja **Respuestas** del mismo Excel)")
+                        with st.form("encuesta_auto", clear_on_submit=True):
+                            respuestas: dict[str, str] = {}
+
+                            for idx, q in enumerate(survey_cols):
+                                q_key = f"q_{idx}"
+                                opciones = survey_options.get(q, []) or []
+
+                                # Prellenar si la pregunta parece pedir NIT/Cédula
+                                default_val = nit_obj if re.search(r"(nit|c[eé]dula)", q, re.I) else ""
+
+                                if len(opciones) > 0:
+                                    # Lista desplegable (encabezado con items debajo)
+                                    sel = st.selectbox(q, [""] + opciones, index=0, key=q_key)
+                                    respuestas[q] = sel
+                                else:
+                                    # Campo libre (input o textarea según longitud)
+                                    if len(q) > 70 or "¿" in q or "Descripción" in q or "Observaciones" in q:
+                                        respuestas[q] = st.text_area(q, value=default_val, key=q_key, height=80)
+                                    else:
+                                        respuestas[q] = st.text_input(q, value=default_val, key=q_key)
+
+                            enviar = st.form_submit_button("Guardar en Excel (Respuestas)")
+                            if enviar:
+                                # Validación mínima: exigir columnas que contengan NIT/Cédula y Nombre
+                                faltantes = []
+                                for pattern in [r"(nit|c[eé]dula)", r"(nombre)"]:
+                                    candidatos = [c for c in survey_cols if re.search(pattern, c, re.I)]
+                                    for c in candidatos:
+                                        if not str(respuestas.get(c, "")).strip():
+                                            faltantes.append(c)
+                                if faltantes:
+                                    st.error("Por favor completa: " + ", ".join(faltantes))
+                                else:
+                                    try:
+                                        append_response_same_file(SURVEY_FILE, SURVEY_SHEET_RESP, survey_cols, respuestas)
+                                        st.success(f"✅ Respuesta guardada en: {SURVEY_FILE} (hoja '{SURVEY_SHEET_RESP}')")
+                                    except Exception as e:
+                                        st.error(f"❌ No se pudo guardar la respuesta: {e}")
+                    # ----------------------------------------------------
                 else:
                     st.dataframe(res, use_container_width=True)
                     st.download_button(
                         "⬇️ Descargar resultados (XLSX)",
                         data=df_to_xlsx_bytes(res),
-                        file_name=f"resultados_NIT_{nit_objetivo or 'busqueda'}.xlsx",
+                        file_name=f"resultados_NIT_{nit_obj or 'busqueda'}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         key="dl_nit",
                     )
     st.markdown("</div>", unsafe_allow_html=True)
 
-# --- Tab CIIU ---
+# ---------------------------
+# TAB CIIU
+# ---------------------------
 with tabs[1]:
     st.markdown('<div class="megag-card">', unsafe_allow_html=True)
     st.markdown("### 🏷️ Búsqueda por CIIU (exacta)")
     st.caption("Comparación exacta contra la columna **CODIGO** de la base CIIU.")
-
-    try:
-        DF_CIIU  # noqa: F823
-    except NameError:
-        DF_CIIU = None
 
     if DF_CIIU is None:
         st.warning("No fue posible cargar la base por CIIU.")
@@ -355,9 +326,8 @@ with tabs[1]:
             if CIIU_COL not in DF_CIIU.columns:
                 st.error(f"La columna '{CIIU_COL}' no existe en la base por CIIU.")
             else:
-                codigo_objetivo = str(valor_ciiu).strip()
-                res = DF_CIIU[DF_CIIU[CIIU_COL].astype(str).str.strip() == codigo_objetivo]
-
+                codigo = str(valor_ciiu).strip()
+                res = DF_CIIU[DF_CIIU[CIIU_COL].astype(str).str.strip() == codigo]
                 st.markdown(f"**Coincidencias:** {len(res)}")
                 if res.empty:
                     st.warning("No se encontraron resultados.")
@@ -366,13 +336,15 @@ with tabs[1]:
                     st.download_button(
                         "⬇️ Descargar resultados (XLSX)",
                         data=df_to_xlsx_bytes(res),
-                        file_name=f"resultados_CIIU_{codigo_objetivo or 'busqueda'}.xlsx",
+                        file_name=f"resultados_CIIU_{codigo or 'busqueda'}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                         key="dl_ciiu",
                     )
     st.markdown("</div>", unsafe_allow_html=True)
 
+# -------------------------------------------------------------------
 # Footer
+# -------------------------------------------------------------------
 st.markdown(
     f"""
     <div style="text-align:center; margin-top:18px; color:{COLORS['text']};">
