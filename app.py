@@ -3,6 +3,7 @@
 import io
 import os
 import re
+from datetime import datetime
 from pathlib import Path
 import pandas as pd
 import streamlit as st
@@ -48,7 +49,7 @@ BRAND_CSS = f"""
 
 .megag-card {{
   background: var(--megag-card);
-  border: 1px solid var(--megag-border);
+  border: 1px solid {COLORS['border']};
   border-radius: 14px;
   padding: 16px 18px;
   box-shadow: 0 6px 18px rgba(0,0,0,0.05);
@@ -76,12 +77,12 @@ BRAND_CSS = f"""
   background-color: #ffffff;
   border-radius: 12px 12px 0 0;
   padding: 10px 14px;
-  border: 1px solid var(--megag-border);
+  border: 1px solid {COLORS['border']};
 }}
 .stTabs [aria-selected="true"] {{
   background: #ffffff;
-  border-bottom: 3px solid var(--megag-primary);
-  color: var(--megag-primary) !important;
+  border-bottom: 3px solid {PRIMARY};
+  color: {PRIMARY} !important;
   font-weight: 800;
 }}
 .dataframe th {{ background: #fbfcfe; }}
@@ -127,10 +128,10 @@ def leer_excel_fijo(path: Path, sheet: str) -> pd.DataFrame:
         df = list(df.values())[0]
     return df
 
-def df_to_xlsx_bytes(df: pd.DataFrame) -> bytes:
+def df_to_xlsx_bytes(df: pd.DataFrame, sheet_name: str = "Resultados") -> bytes:
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as w:
-        df.to_excel(w, index=False, sheet_name="Resultados")
+        df.to_excel(w, index=False, sheet_name=sheet_name)
     buf.seek(0)
     return buf.read()
 
@@ -166,25 +167,35 @@ def append_response_same_file(path: Path, sheet_resp: str, columns: list[str], r
     Si no existe la hoja, la crea con los encabezados = columns.
     Conserva las demás hojas.
     """
-    # Cargar todas las hojas existentes (o crear libro vacío)
     try:
         book = pd.read_excel(path, sheet_name=None)
     except FileNotFoundError:
         book = {}
 
-    # Hoja de respuestas existente o nueva con encabezados
     df_resp = book.get(sheet_resp, pd.DataFrame(columns=columns))
-
-    # Alinear al orden de columnas de la plantilla
     aligned = {col: row.get(col, "") for col in columns}
     df_resp = pd.concat([df_resp, pd.DataFrame([aligned])], ignore_index=True)
     book[sheet_resp] = df_resp
 
-    # Escribir TODAS las hojas (plantilla + respuestas)
     path.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(path, engine="openpyxl") as w:
         for name, d in book.items():
             d.to_excel(w, index=False, sheet_name=name)
+
+def build_single_response_xlsx_bytes(columns: list[str], row: dict, sheet: str = "Respuestas") -> bytes:
+    df = pd.DataFrame([{col: row.get(col, "") for col in columns}])
+    return df_to_xlsx_bytes(df, sheet_name=sheet)
+
+def save_callback(path_str: str, sheet_resp: str):
+    cols = st.session_state.get("__enc_cols", [])
+    row  = st.session_state.get("__enc_row", {})
+    if cols and row:
+        try:
+            append_response_same_file(Path(path_str), sheet_resp, cols, row)
+            st.session_state["__enc_saved_ok"] = True
+        except Exception as e:
+            st.session_state["__enc_saved_ok"] = False
+            st.session_state["__enc_error"] = str(e)
 
 # -------------------------------------------------------------------
 # Header con logo + título
@@ -192,7 +203,7 @@ def append_response_same_file(path: Path, sheet_resp: str, columns: list[str], r
 col_logo, col_title = st.columns([1, 5])
 with col_logo:
     try:
-        st.image(LOGO_PATH, width=120)  # ancho fijo => nítido
+        st.image(LOGO_PATH, width=120)
     except Exception:
         st.write("")
 with col_title:
@@ -226,6 +237,20 @@ except Exception as e:
 # -------------------------------------------------------------------
 tabs = st.tabs(["🔢 Buscar por NIT", "🏷️ Buscar por CIIU"])
 
+# ========= ESTADO PARA NIT =========
+if "nit_search_done" not in st.session_state:
+    st.session_state["nit_search_done"] = False
+if "nit_found" not in st.session_state:
+    st.session_state["nit_found"] = False
+if "nit_obj" not in st.session_state:
+    st.session_state["nit_obj"] = ""
+if "nit_result" not in st.session_state:
+    st.session_state["nit_result"] = pd.DataFrame()
+if "survey_cols_cache" not in st.session_state:
+    st.session_state["survey_cols_cache"] = None
+if "survey_opts_cache" not in st.session_state:
+    st.session_state["survey_opts_cache"] = None
+
 # ---------------------------
 # TAB NIT
 # ---------------------------
@@ -238,7 +263,24 @@ with tabs[0]:
         st.warning("No fue posible cargar la base por NIT.")
     else:
         valor_nit_in = st.text_input("NIT a buscar", placeholder="Ej: 901400111", key="nit_input")
-        if st.button("Buscar en BD NIT", type="primary", key="btn_nit"):
+
+        col_b1, col_b2 = st.columns([1,1])
+        with col_b1:
+            buscar_clicked = st.button("Buscar en BD NIT", type="primary", key="btn_nit")
+        with col_b2:
+            if st.button("🔄 Nueva búsqueda", key="btn_reset_nit"):
+                st.session_state["nit_search_done"] = False
+                st.session_state["nit_found"] = False
+                st.session_state["nit_obj"] = ""
+                st.session_state["nit_result"] = pd.DataFrame()
+                st.session_state["__enc_cols"] = []
+                st.session_state["__enc_row"] = {}
+                st.session_state["__enc_saved_ok"] = False
+                st.session_state["__enc_error"] = ""
+                st.rerun()
+
+        # Si se hace clic en Buscar, calculamos y guardamos en estado
+        if buscar_clicked:
             if NIT_COL not in DF_NIT.columns:
                 st.error(f"La columna '{NIT_COL}' no existe en la base por NIT.")
             else:
@@ -247,67 +289,92 @@ with tabs[0]:
                 tmp["_NIT_NORM"] = tmp[NIT_COL].astype(str).map(normalizar_nit)
                 res = tmp[tmp["_NIT_NORM"] == nit_obj].drop(columns=["_NIT_NORM"], errors="ignore")
 
-                st.markdown(f"**Coincidencias:** {len(res)}")
-                if res.empty:
-                    st.warning("No se encontraron resultados en la base por NIT.")
+                st.session_state["nit_search_done"] = True
+                st.session_state["nit_found"] = (len(res) > 0)
+                st.session_state["nit_obj"] = nit_obj
+                st.session_state["nit_result"] = res
 
-                    # ---------------- ENCUESTA DINÁMICA ----------------
+                # cachear plantilla encuesta al primer uso
+                if not st.session_state["nit_found"]:
                     try:
-                        survey_cols, survey_options = load_survey_template(SURVEY_FILE, SURVEY_SHEET_TEMPLATE)
+                        cols, opts = load_survey_template(SURVEY_FILE, SURVEY_SHEET_TEMPLATE)
                     except Exception as e:
                         st.error(f"No se pudo leer la plantilla de encuesta: {e}")
-                        survey_cols, survey_options = [], {}
+                        cols, opts = [], {}
+                    st.session_state["survey_cols_cache"] = cols
+                    st.session_state["survey_opts_cache"] = opts
 
-                    if survey_cols:
-                        st.markdown("#### 📝 Registrar datos (se guardarán en la hoja **Respuestas** del mismo Excel)")
-                        with st.form("encuesta_auto", clear_on_submit=True):
-                            respuestas: dict[str, str] = {}
+        # Render en función del estado (¡no dependemos del estado del botón!)
+        if st.session_state["nit_search_done"]:
+            st.markdown(f"**Coincidencias:** {len(st.session_state['nit_result'])}")
+            if st.session_state["nit_found"]:
+                st.dataframe(st.session_state["nit_result"], use_container_width=True)
+                st.download_button(
+                    "⬇️ Descargar resultados (XLSX)",
+                    data=df_to_xlsx_bytes(st.session_state["nit_result"]),
+                    file_name=f"resultados_NIT_{st.session_state['nit_obj'] or 'busqueda'}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    key="dl_nit",
+                )
+            else:
+                st.warning("No se encontraron resultados en la base por NIT.")
+                survey_cols = st.session_state["survey_cols_cache"] or []
+                survey_options = st.session_state["survey_opts_cache"] or {}
 
-                            for idx, q in enumerate(survey_cols):
-                                q_key = f"q_{idx}"
-                                opciones = survey_options.get(q, []) or []
+                if survey_cols:
+                    st.markdown("#### 📝 Registrar datos (se guardarán en la hoja **Respuestas** del mismo Excel y se descargará el XLSX)")
 
-                                # Prellenar si la pregunta parece pedir NIT/Cédula
-                                default_val = nit_obj if re.search(r"(nit|c[eé]dula)", q, re.I) else ""
+                    respuestas: dict[str, str] = {}
+                    for idx, q in enumerate(survey_cols):
+                        q_key = f"enc_{idx}"
+                        opciones = survey_options.get(q, []) or []
 
-                                if len(opciones) > 0:
-                                    # Lista desplegable (encabezado con items debajo)
-                                    sel = st.selectbox(q, [""] + opciones, index=0, key=q_key)
-                                    respuestas[q] = sel
-                                else:
-                                    # Campo libre (input o textarea según longitud)
-                                    if len(q) > 70 or "¿" in q or "Descripción" in q or "Observaciones" in q:
-                                        respuestas[q] = st.text_area(q, value=default_val, key=q_key, height=80)
-                                    else:
-                                        respuestas[q] = st.text_input(q, value=default_val, key=q_key)
+                        default_val = st.session_state["nit_obj"] if re.search(r"(nit|c[eé]dula)", q, re.I) else ""
 
-                            enviar = st.form_submit_button("Guardar en Excel (Respuestas)")
-                            if enviar:
-                                # Validación mínima: exigir columnas que contengan NIT/Cédula y Nombre
-                                faltantes = []
-                                for pattern in [r"(nit|c[eé]dula)", r"(nombre)"]:
-                                    candidatos = [c for c in survey_cols if re.search(pattern, c, re.I)]
-                                    for c in candidatos:
-                                        if not str(respuestas.get(c, "")).strip():
-                                            faltantes.append(c)
-                                if faltantes:
-                                    st.error("Por favor completa: " + ", ".join(faltantes))
-                                else:
-                                    try:
-                                        append_response_same_file(SURVEY_FILE, SURVEY_SHEET_RESP, survey_cols, respuestas)
-                                        st.success(f"✅ Respuesta guardada en: {SURVEY_FILE} (hoja '{SURVEY_SHEET_RESP}')")
-                                    except Exception as e:
-                                        st.error(f"❌ No se pudo guardar la respuesta: {e}")
-                    # ----------------------------------------------------
-                else:
-                    st.dataframe(res, use_container_width=True)
+                        if len(opciones) > 0:
+                            sel = st.selectbox(q, [""] + opciones, index=0, key=q_key)
+                            respuestas[q] = sel
+                        else:
+                            if len(q) > 70 or "¿" in q or "Descripción" in q or "Observaciones" in q:
+                                respuestas[q] = st.text_area(q, value=default_val, key=q_key, height=80)
+                            else:
+                                respuestas[q] = st.text_input(q, value=default_val, key=q_key)
+
+                    # Validación mínima (NIT/Cédula y Nombre)
+                    faltantes = []
+                    for pattern in [r"(nit|c[eé]dula)", r"(nombre)"]:
+                        candidatos = [c for c in survey_cols if re.search(pattern, c, re.I)]
+                        for c in candidatos:
+                            if not str(respuestas.get(c, "")).strip():
+                                faltantes.append(c)
+
+                    # Guardar en session_state para el callback
+                    st.session_state["__enc_cols"] = survey_cols
+                    st.session_state["__enc_row"]  = respuestas
+
+                    # Bytes para descargar SOLO esta respuesta
+                    file_bytes = build_single_response_xlsx_bytes(survey_cols, respuestas, sheet=SURVEY_SHEET_RESP)
+                    file_name  = f"encuesta_{st.session_state['nit_obj'] or 'sin_nit'}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+
                     st.download_button(
-                        "⬇️ Descargar resultados (XLSX)",
-                        data=df_to_xlsx_bytes(res),
-                        file_name=f"resultados_NIT_{nit_obj or 'busqueda'}.xlsx",
+                        "💾 Guardar y descargar encuesta (XLSX)",
+                        data=file_bytes,
+                        file_name=file_name,
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        key="dl_nit",
+                        key="dl_save_and_download",
+                        disabled=bool(faltantes),
+                        on_click=save_callback,
+                        args=(str(SURVEY_FILE), SURVEY_SHEET_RESP),
+                        help=("Se requiere completar: " + ", ".join(faltantes)) if faltantes else None,
+                        use_container_width=True
                     )
+
+                    if "__enc_saved_ok" in st.session_state:
+                        if st.session_state["__enc_saved_ok"]:
+                            st.success(f"✅ Respuesta guardada en: {SURVEY_FILE} (hoja '{SURVEY_SHEET_RESP}')")
+                        else:
+                            st.error("❌ No se pudo guardar en el Excel maestro: " + st.session_state.get("__enc_error", ""))
+
     st.markdown("</div>", unsafe_allow_html=True)
 
 # ---------------------------
